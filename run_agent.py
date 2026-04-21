@@ -7069,6 +7069,10 @@ class AIAgent:
             or "bedrock-runtime." in base
         )
 
+    def _is_copilot_api(self) -> bool:
+        """Return True when the base URL targets GitHub Copilot's API."""
+        return "api.githubcopilot.com" in self._base_url_lower
+
     def _is_qwen_portal(self) -> bool:
         """Return True when the base URL targets Qwen Portal."""
         return "portal.qwen.ai" in self._base_url_lower
@@ -7256,6 +7260,16 @@ class AIAgent:
             if is_xai_responses and getattr(self, "session_id", None):
                 kwargs["extra_headers"] = {"x-grok-conv-id": self.session_id}
 
+            # Copilot x-initiator billing optimization for Responses API
+            if is_github_responses and self._is_copilot_api():
+                _has_prior = any(
+                    isinstance(item, dict) and item.get("role") in ("assistant", "tool")
+                    for item in (kwargs.get("input") or [])
+                )
+                if not _has_prior:
+                    kwargs.setdefault("extra_headers", {})
+                    kwargs["extra_headers"]["x-initiator"] = "user"
+
             return kwargs
 
         sanitized_messages = api_messages
@@ -7337,6 +7351,21 @@ class AIAgent:
             "messages": sanitized_messages,
             "timeout": self._resolved_api_call_timeout(),
         }
+
+        # ── Copilot x-initiator billing optimization ───────────────────
+        # GitHub Copilot bills premium requests based on the x-initiator
+        # header: "user" counts as a premium request, "agent" is free
+        # (tool-call continuations).  The default_headers on the client
+        # are set to "agent".  Override to "user" only for the first
+        # call in a conversation (no assistant/tool messages yet).
+        if self._is_copilot_api():
+            _has_prior_turns = any(
+                m.get("role") in ("assistant", "tool")
+                for m in sanitized_messages
+                if isinstance(m, dict)
+            )
+            if not _has_prior_turns:
+                api_kwargs["extra_headers"] = {"x-initiator": "user"}
         try:
             from agent.auxiliary_client import _fixed_temperature_for_model
         except Exception:
